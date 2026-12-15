@@ -41,6 +41,36 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+    # Test 32 (DNS/Zonemaster) starts its own `docker run zonemaster/cli`, and the
+    # webperf-core image has no Docker. So test 32 runs from the checked out code
+    # directly on the runner, and the other tests run in the image as before.
+    - name: Split tests between image and runner
+      id: tests
+      shell: bash
+      env:
+        TESTS: ${{ github.event.inputs.test }}
+      run: |
+        image_tests=()
+        run_dns=false
+        IFS=',' read -ra parts <<< "${TESTS// /}"
+        for t in "${parts[@]}"; do
+          if [ "$t" = "32" ]; then run_dns=true; elif [ -n "$t" ]; then image_tests+=("$t"); fi
+        done
+        echo "image=$(IFS=','; echo "${image_tests[*]}")" >> "$GITHUB_OUTPUT"
+        echo "dns=$run_dns" >> "$GITHUB_OUTPUT"
+    # Checkout first: it cleans the workspace, which would remove downloaded data/ files
+    - if: ${{ steps.tests.outputs.dns == 'true' }}
+      name: Check out repository code
+      uses: actions/checkout@v7
+    - if: ${{ steps.tests.outputs.dns == 'true' }}
+      name: Setup python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.13'
+        architecture: 'x64'
+    - if: ${{ steps.tests.outputs.dns == 'true' }}
+      name: Setup dependencies using pip
+      run: pip install -r requirements.txt
     - name: Download IP2LOCATION DB (Using repository secret)
       continue-on-error: true
       shell: bash
@@ -78,9 +108,17 @@ jobs:
       run: |
         mkdir -p data/
         wget -q -O data/disconnect-services.json https://raw.githubusercontent.com/disconnectme/disconnect-tracking-protection/master/services.json
-    - name: Pull the published Docker image
+    - if: ${{ steps.tests.outputs.image != '' }}
+      name: Pull the published Docker image
       run: docker pull ${{ env.WEBPERF_IMAGE }}
-    - name: Test ${{ github.event.inputs.test }} for ${{ github.event.inputs.url }}
+    - if: ${{ steps.tests.outputs.image != '' }}
+      name: Test ${{ steps.tests.outputs.image }} for ${{ github.event.inputs.url }}
       run: |
-        testresult=$(docker run -v "$PWD/data:/usr/src/runner/data:ro" ${{ env.WEBPERF_IMAGE }} python default.py -t ${{ github.event.inputs.test }} -r --setting general.review.details=${{ github.event.inputs.details }} --setting general.review.data=${{ github.event.inputs.data }} --setting general.review.improve-only=${{ github.event.inputs.improve }} --setting general.language=${{ github.event.inputs.language }} --setting tests.sitespeed.timeout=60 -u ${{ github.event.inputs.url }})
+        testresult=$(docker run -v "$PWD/data:/usr/src/runner/data:ro" ${{ env.WEBPERF_IMAGE }} python default.py -t ${{ steps.tests.outputs.image }} -r --setting general.review.details=${{ github.event.inputs.details }} --setting general.review.data=${{ github.event.inputs.data }} --setting general.review.improve-only=${{ github.event.inputs.improve }} --setting general.language=${{ github.event.inputs.language }} --setting tests.sitespeed.timeout=60 -u ${{ github.event.inputs.url }})
         echo "$testresult"
+    # Zonemaster queries the zone's, the TLD's and the root's name servers, which
+    # takes longer than the default 180 s from a GitHub runner.
+    - if: ${{ steps.tests.outputs.dns == 'true' }}
+      name: Test 32 for ${{ github.event.inputs.url }}
+      run: |
+        python default.py -t 32 -r --setting general.review.details=${{ github.event.inputs.details }} --setting general.review.data=${{ github.event.inputs.data }} --setting general.review.improve-only=${{ github.event.inputs.improve }} --setting general.language=${{ github.event.inputs.language }} --setting tests.dns.timeout=600 -u ${{ github.event.inputs.url }}
